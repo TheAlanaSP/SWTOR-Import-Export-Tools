@@ -546,19 +546,10 @@ class Granny2:
                     count += len(bone.name) + 1
         while (count % 16) != 0:
             count += 1
-        # Cached Offsets
+        # Cache entries are 8 bytes on both formats. Count the same optional
+        # header pointers and table entries that write() actually emits.
         self.offset_cached_offsets = count
-        count += 24
-        count += 40 * self.num_meshes
-        count += 8 * self.num_materials
-        for mesh in self.mesh_buffer.values():
-            count += 8 * mesh.num_used_bones
-        # 2 pointer entries per attachment bone (name, parent bone name) --
-        # this was missing here, even though the 64-bit path (which instead
-        # uses the num_cached_offsets property directly) already accounts
-        # for it. Caused a buffer-overrun crash on any 32-bit export with
-        # attachment bones present.
-        count += 16 * self.num_attachments
+        count += self.num_cached_offsets * 8
         while (count % 16) != 0:
             count += 1
         # BNRY/LTLE

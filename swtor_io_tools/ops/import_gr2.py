@@ -834,6 +834,17 @@ def build(gr2,
         blend_mesh.from_pydata([vert.position for vert in mesh.vertex_buffer.values()],
                           [],
                           [index for index in mesh.indices_buffer.values()])
+
+        # Populate corner colours before validate() removes duplicate faces.
+        # Blender then removes the matching corner data along with those faces.
+        if mesh.raw_bit_flag2 & 16:
+            attr = blend_mesh.color_attributes.new(name="GR2 Color", type='FLOAT_COLOR', domain='CORNER')
+            colors = np.array([
+                (*[max(0, min(255, c)) / 255.0 for c in v.color], v.color_alpha / 255.0)
+                for v in mesh.vertex_buffer.values()
+            ], dtype=np.float32)
+            indices = np.fromiter(chain.from_iterable(mesh.indices_buffer.values()), dtype=np.int32)
+            attr.data.foreach_set("color", colors[indices].ravel())
         
         # Original (file-exact) material names in slot order. Blender renames
         # data-blocks on name collision (e.g. a second "default" material becomes
@@ -895,17 +906,6 @@ def build(gr2,
             blend_mesh.polygons.foreach_set("use_smooth", np.ones(len(blend_mesh.polygons), dtype=np.bool_))
             blend_mesh.normals_split_custom_set(custom_loop_normals.reshape(-1, 3).tolist())
 
-
-        # Preserve the packed vertex colour as linear byte-normalized values.
-        # Store it on corners so it can be edited independently at seams.
-        if mesh.raw_bit_flag2 & 16:
-            attr = blend_mesh.color_attributes.new(name="GR2 Color", type='FLOAT_COLOR', domain='CORNER')
-            colors = np.array([
-                (*[max(0, min(255, c)) / 255.0 for c in v.color], v.color_alpha / 255.0)
-                for v in mesh.vertex_buffer.values()
-            ], dtype=np.float32)
-            indices = np.fromiter(chain.from_iterable(mesh.indices_buffer.values()), dtype=np.int32)
-            attr.data.foreach_set("color", colors[indices].ravel())
 
         # Create Blender Object
         if use_file_name_as_object_name:
