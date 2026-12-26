@@ -295,10 +295,10 @@ def read(operator, filepath):
     num_attachment_bones = dv.getUint16(pos, 1)          # Number of attachment bones in this file
     pos += 2
 
-    pos += 16
-
-    # gr2.bounds = Granny2.BoundingBox([dv.getFloat32(pos + (i * 4), 1) for i in range(8)])
+    # The global bounds precede the 16 reserved bytes in the BWAG header.
+    gr2.bounds = Granny2.BoundingBox([dv.getFloat32(pos + (i * 4), 1) for i in range(8)])
     pos += 32
+    pos += 16
 
 
 
@@ -383,6 +383,8 @@ def read(operator, filepath):
             vertex_size = dv.getUint16(pos, 1)
             pos += 2
 
+        mesh.raw_bit_flag2 = bit_flag2
+
         # Total number of vertices used by this mesh
         num_vertices = dv.getUint32(pos, 1)
         pos += 4
@@ -457,7 +459,8 @@ def read(operator, filepath):
                 pos += 4
 
             if bit_flag2 & 16:  # 0x10
-                vertex.color = Color([dv.getUint8(pos + k) for k in range(3)])
+                vertex.color = Vector([dv.getUint8(pos + k) for k in range(3)])
+                vertex.color_alpha = dv.getUint8(pos + 3)
                 pos += 4
 
             if bit_flag2 & 32:  # 0x20
@@ -494,6 +497,7 @@ def read(operator, filepath):
     # Materials
     # NOTE: I wish there was a more efficient way to do this!
     gr2.material_names = {}
+    gr2.has_material_table = bool(num_materials)
     if num_materials:
         pos = offset_material_name_offsets
         for i in range(num_materials):
@@ -892,6 +896,17 @@ def build(gr2,
             blend_mesh.normals_split_custom_set(custom_loop_normals.reshape(-1, 3).tolist())
 
 
+        # Preserve the packed vertex colour as linear byte-normalized values.
+        # Store it on corners so it can be edited independently at seams.
+        if mesh.raw_bit_flag2 & 16:
+            attr = blend_mesh.color_attributes.new(name="GR2 Color", type='FLOAT_COLOR', domain='CORNER')
+            colors = np.array([
+                (*[max(0, min(255, c)) / 255.0 for c in v.color], v.color_alpha / 255.0)
+                for v in mesh.vertex_buffer.values()
+            ], dtype=np.float32)
+            indices = np.fromiter(chain.from_iterable(mesh.indices_buffer.values()), dtype=np.int32)
+            attr.data.foreach_set("color", colors[indices].ravel())
+
         # Create Blender Object
         if use_file_name_as_object_name:
             # Crude filepath separator-agnostic handling
@@ -914,8 +929,14 @@ def build(gr2,
         # naming rules could silently corrupt before export.
         ob["gr2_original_name"] = mesh.original_name
         ob["gr2_material_names"] = json.dumps(original_material_names)
+        ob["gr2_has_material_table"] = gr2.has_material_table
+        ob["gr2_piece_metadata"] = json.dumps([
+            {"index": p.index, "material_index": p.material_index}
+            for p in mesh.piece_header_buffer.values()
+        ])
         ob["gr2_lod"] = mesh.lod
         ob["gr2_bit_flag1"] = mesh.raw_bit_flag1
+        ob["gr2_bit_flag2"] = mesh.raw_bit_flag2
         # File-level: replicated onto every sibling object produced from this same
         # source file, since the exporter operates per-object (one object = one
         # exported .gr2), and any one of them might be the one selected for export.

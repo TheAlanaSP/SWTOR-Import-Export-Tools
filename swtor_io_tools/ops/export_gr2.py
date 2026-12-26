@@ -41,7 +41,7 @@ class ExportGR2(Operator, ExportHelper):
     )
     has_clo: BoolProperty(
         name="Has .clo file?",
-        description="Enable if there is a corresponding .clo file to go with this model",
+        description="Force the cloth type flag on. Imported cloth types are also retained when Preserve Imported Flags is enabled",
         default=False)
     version: EnumProperty(
         name="Format",
@@ -54,12 +54,33 @@ class ExportGR2(Operator, ExportHelper):
     )
     triangulate: BoolProperty(
         name="Triangulate",
-        description="GR2 only supports triangles. Enable this if your mesh has quad or n-gon "
-                    "faces (e.g. it wasn't round-tripped from a .gr2 import, or you've added new "
-                    "geometry). Off by default: known-good round-tripped meshes are already "
-                    "triangles, and this avoids re-triangulating -- and potentially subtly "
-                    "changing the tessellation of -- files that already work.",
-        default=False)
+        description="Convert quads and n-gons to triangles for GR2. When disabled, only triangle meshes can be exported",
+        default=True,
+    )
+
+    preserve_imported_flags: BoolProperty(
+        name="Preserve Imported Flags",
+        description="Use gr2_lod, gr2_bit_flag1, gr2_bit_flag2 and gr2_type_flag from the object's custom properties where supported",
+        default=True,
+    )
+    override_material_names: BoolProperty(
+        name="Override Material Names",
+        description="Export slots 1 and 2 as default and defaultMirror. Other names and Blender materials are unchanged",
+        default=False,
+    )
+
+    def draw(self, context):
+        options = self.layout.box()
+        options.label(text="Export Options")
+        options.prop(self, "version")
+        options.prop(self, "triangulate")
+        options.prop(self, "has_clo", text="Cloth File (.clo)")
+        options.prop(self, "preserve_imported_flags")
+        options.prop(self, "override_material_names")
+        axes = self.layout.box()
+        axes.label(text="Axis Conversion")
+        axes.prop(self, "axis_forward", text="Forward")
+        axes.prop(self, "axis_up", text="Up")
 
     def execute(self, context):
         # type: (Context) -> Set[str]
@@ -72,281 +93,28 @@ class ExportGR2(Operator, ExportHelper):
         #     to_up=self.axis_up
         # ).to_4x4() @ Matrix.Scale(0.1, 4)  # Scale down to 10%
 
-        # Cache selected objects.
-        obs = context.selected_objects
-
-        for ob in obs:
-            if len(obs) == 1:
-                path = os.path.normpath(self.filepath)
-            else:
-                path = os.path.join(os.path.split(self.filepath)[0],
-                                    ob.name.replace(' ', '_') + ".gr2")
-
-            # Clear selected object(s).
-            bpy.ops.object.select_all(action='DESELECT')
-
-            # Select ob
-            ob.select_set(True)
-
-            # Export ob
+        if context.mode != 'OBJECT' and bpy.ops.object.mode_set.poll():
+            bpy.ops.object.mode_set(mode='OBJECT')
+        objects = [ob for ob in context.selected_objects if ob.type == 'MESH']
+        if not objects:
+            self.report({'ERROR'}, "Select at least one mesh to export.")
+            return {'CANCELLED'}
+        for ob in objects:
+            path = (os.path.normpath(self.filepath) if len(objects) == 1 else
+                    os.path.join(os.path.dirname(self.filepath), ob.name.replace(" ", "_") + ".gr2"))
             if not save(self, context, path, ob, global_matrix=global_matrix, version=int(self.version)):
                 return {'CANCELLED'}
-
+        self.report({'INFO'}, "GR2 export complete")
         return {'FINISHED'}
 
 
-def parse(ob, mesh, has_clo=False, version=5, operator=None, triangulate=False):
-    # type: (Object, Mesh, bool, int, Optional[Operator], bool) -> Granny2
-    gr2 = Granny2()
-
-    gr2.version = version
-
-    # Meshes
-    # gr2_original_name: prefer the name captured at import time over the
-    # current Blender object name, since Blender force-renames objects on
-    # collision (e.g. "Name.001") -- without this, a second imported object
-    # sharing a source name with an existing one would bake the corrupted
-    # name back into the export.
-    mesh_name = ob.get("gr2_original_name", ob.name)
-    gr2.mesh_buffer = {0: Granny2.Mesh(mesh_name)}
-    gmesh = gr2.mesh_buffer[0]
-
-    # gr2_material_names: prefer the original (file-exact) material names
-    # captured at import time, index-matched to this object's material slots.
-    # Blender renames material data-blocks on name collision (a second
-    # "default" material becomes "default.001"), which is common across
-    # SWTOR assets sharing generic material names -- material.name alone
-    # can't be trusted for round-tripping.
-    gr2_material_names = None
-    if "gr2_material_names" in ob:
-        try:
-            gr2_material_names = json.loads(ob["gr2_material_names"])
-        except (ValueError, TypeError):
-            gr2_material_names = None
-
-    # GR2 only ever stores triangles -- num_indices is always num_polygons * 3,
-    # and every indices-buffer entry is a 3-vertex triangle. calc_loop_triangles()
-    # gives a read-only triangulated view without modifying the actual mesh
-    # data; it's harmless to call even when unused below.
-    mesh.calc_loop_triangles()
-    has_non_tri_faces = any(len(p.vertices) != 3 for p in mesh.polygons)
-
-    if has_non_tri_faces and not triangulate:
-        # Confirmed: exporting quad/n-gon faces without triangulating corrupts
-        # the file (each quad was silently written as one bogus 3-index
-        # "triangle" using only 3 of its 4 vertices). Triangulation is opt-in
-        # rather than automatic here by request -- known-good round-tripped
-        # meshes are already all-triangle, so this only ever affects meshes
-        # that need it, and avoids silently re-tessellating anything.
-        if operator is not None:
-            operator.report(
-                {'WARNING'},
-                f"'{ob.name}' has quad or n-gon faces and \"Triangulate\" is disabled -- "
-                f"GR2 only supports triangles, so this export may be malformed. Enable "
-                f"\"Triangulate\" in the export options to fix this."
-            )
-        faces = mesh.polygons
-    else:
-        faces = mesh.loop_triangles
-
-    # Parse materials / sub-meshes
-    gr2.material_names = {}
-    gmesh.piece_header_buffer = {}
-
-    # A mesh with no material slots at all (e.g. a fresh Blender primitive)
-    # still has real geometry that needs to end up in exactly one piece --
-    # otherwise no pieces get created, num_pieces stays 0, and re-importing
-    # the file crashes matching real triangle data against an empty
-    # per-piece material_indices list (confirmed).
-    has_materials = len(mesh.materials) > 0
-    material_count = len(mesh.materials) if has_materials else 1
-
-    offset_indices = 0
-    for i in range(material_count):
-        material = mesh.materials[i] if has_materials else None
-        num_polygons: int = 0
-        co_x: List[float] = []
-        co_y: List[float] = []
-        co_z: List[float] = []
-
-        for tri in faces:
-            tri_material_index = tri.material_index if has_materials else 0
-            if tri_material_index == i:
-                num_polygons += 1
-                for v in tri.vertices:
-                    vertex = mesh.vertices[v]
-                    co_x.append(vertex.co[0])
-                    co_y.append(vertex.co[1])
-                    co_z.append(vertex.co[2])
-
-        piece = Granny2.Piece()
-        piece.material_index = piece.index = i
-        piece.num_polygons = num_polygons
-        # Cumulative sum of all preceding pieces' triangle counts -- the
-        # previous code only added the immediately-preceding piece's count,
-        # which happened to work for meshes with at most 2 materials but
-        # under-counts for 3+ (offsets from 2+ pieces back were dropped).
-        piece.offset_indices = offset_indices
-        offset_indices += num_polygons
-
-        if co_x:
-            piece.bounds = Granny2.BoundingBox(
-                (min(co_x), min(co_y), min(co_z), 1.0, max(co_x), max(co_y), max(co_z), 1.0))
-        else:
-            # Material slot exists but has no triangles assigned to it.
-            piece.bounds = Granny2.BoundingBox((0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0))
-
-        if gr2_material_names is not None and i < len(gr2_material_names):
-            gr2.material_names[i] = gr2_material_names[i]
-        elif material is not None:
-            gr2.material_names[i] = material.name
-        else:
-            gr2.material_names[i] = "default"
-        gmesh.piece_header_buffer[i] = piece
-
-    # Parse bone names
-    if ob.bone_bounds.keys() == ob.vertex_groups.keys():
-        gmesh.bone_buffer = {i: Granny2.Bone(bone.name, bone.bounds[:])
-                             for i, bone in enumerate(ob.bone_bounds.values())}
-    else:
-        gmesh.bone_buffer = {i: Granny2.Bone(name)
-                             for i, name in enumerate(ob.vertex_groups.keys())}
-
-    # Parse mesh vertices. GR2 needs a distinct vertex entry for every unique
-    # (position, normal, tangent, UV) combination, not just every unique
-    # position -- two triangle corners can share a position but need
-    # different data at any hard edge or UV seam. The previous code deduped
-    # by raw Blender vertex index alone ("first loop wins"), which silently
-    # discarded the correct normal/UV for every corner after the first at any
-    # such split point (confirmed: this is why a hard-shaded test cube came
-    # back with visibly wrong face normals after export, despite having
-    # entirely correct topology). Bone weights/indices are per-vertex, not
-    # per-loop, in Blender, so every split copy of a given vertex always gets
-    # identical weight data -- no extra handling needed there.
-    gmesh.vertex_buffer = {}
-    loop_to_vertex_id = {}
-    seen_keys = {}
-
-    for loop_index, loop in enumerate(mesh.loops):
-        vert = mesh.vertices[loop.vertex_index]
-        tex = mesh.uv_layers.active.data[loop_index].uv
-
-        key = (
-            loop.vertex_index,
-            round(loop.normal[0], 5), round(loop.normal[1], 5), round(loop.normal[2], 5),
-            round(loop.tangent[0], 5), round(loop.tangent[1], 5), round(loop.tangent[2], 5),
-            round(loop.bitangent_sign, 5),
-            round(tex[0], 5), round(tex[1], 5),
-        )
-
-        existing_id = seen_keys.get(key)
-        if existing_id is not None:
-            loop_to_vertex_id[loop_index] = existing_id
-            continue
-
-        new_id = len(gmesh.vertex_buffer)
-        seen_keys[key] = new_id
-        loop_to_vertex_id[loop_index] = new_id
-
-        pos = vert.co
-        nor = loop.normal
-        tan = loop.tangent
-        bit = loop.bitangent_sign
-
-        vertex = Granny2.Vertex(pos)
-
-        if gmesh.bone_buffer:
-            groups = sorted([(g.group, g.weight) for g in vert.groups],
-                            key=lambda xy: (xy[1], xy[0]),
-                            reverse=True)
-
-            if len(groups) > 4:
-                groups = groups[:4]
-            else:
-                for _ in range(4 - len(groups)):
-                    groups.append((groups[0][0] if groups else 0.0, 0.0))
-
-            vertex.bone_indices = Vector([groups[j][0] for j in range(4)])
-            vertex.bone_weights = Vector([groups[j][1] for j in range(4)])
-
-        vertex.normals = Vector(nor[:3] + (1.0,))
-        vertex.tangents = Vector(tan[:3] + (-bit,))
-        vertex.uv_layer0 = Vector(tex[:2])
-
-        gmesh.vertex_buffer[new_id] = vertex
-
-    # Parse mesh indices. Each face (triangle or, if triangulation is
-    # disabled and the mesh has non-tri faces, raw polygon) exposes its loop
-    # indices in the same order as its vertex indices -- use those to look up
-    # the correct split-vertex id for each corner, rather than the raw
-    # (unsplit) vertex index.
-    def _face_loop_indices(face):
-        return face.loops if hasattr(face, "loops") else face.loop_indices
-
-    gmesh.indices_buffer = {
-        i: tuple(loop_to_vertex_id[li] for li in _face_loop_indices(tri))
-        for i, tri in enumerate(faces)
-    }
-
-    # LOD / BitFlag1: prefer captured values over the previous heuristics.
-    # gr2_lod distinguishes normal/LOD/occluder/collision meshes -- the old
-    # code always wrote 0 (see Stage 1 notes). gr2_bit_flag1 is the real
-    # collision (0x2000) / static (0x8000) bit data; Mesh.bit_flag1 falls
-    # back to its previous boneless-mesh heuristic when this isn't set
-    # (see the updated property in types/gr2.py).
-    gmesh.lod = ob.get("gr2_lod", 0)
-    if "gr2_bit_flag1" in ob:
-        gmesh.raw_bit_flag1 = ob["gr2_bit_flag1"]
-
-    # Type Flag. The has_clo checkbox is the user's explicit intent for
-    # *this* export and stays authoritative (someone may deliberately pair
-    # a previously-plain mesh with a new .clo, or vice versa) -- but if the
-    # captured gr2_type_flag disagrees, that's worth surfacing rather than
-    # silently discarding.
-    gr2.type_flag = 1 if has_clo else 0
-    if "gr2_type_flag" in ob and ob["gr2_type_flag"] != gr2.type_flag and operator is not None:
-        operator.report(
-            {'WARNING'},
-            f"'{ob.name}': imported type_flag was {ob['gr2_type_flag']}, exporting as "
-            f"{gr2.type_flag} based on the \"Has .clo file?\" checkbox."
-        )
-
-    # Attachment bones (VFX/socket points). File-level round-trip data,
-    # captured verbatim from the import-time custom property -- these were
-    # never editable in Blender to begin with, so there's nothing to
-    # reconcile against current object state the way lod/bit_flag1/materials
-    # are. Malformed/missing JSON just means no attachment bones get written,
-    # matching a mesh that never had any.
-    gr2.attachment_bones = []
-    if "gr2_attachment_bones" in ob:
-        try:
-            gr2.attachment_bones = json.loads(ob["gr2_attachment_bones"])
-        except (ValueError, TypeError):
-            if operator is not None:
-                operator.report(
-                    {'WARNING'},
-                    f"'{ob.name}': gr2_attachment_bones custom property couldn't be parsed -- "
-                    f"exporting with no attachment bones."
-                )
-
-    # Calculate Bounds
-    gr2.bounds = Granny2.BoundingBox(
-        (
-            min([co[0] for co in ob.bound_box]),
-            min([co[1] for co in ob.bound_box]),
-            min([co[2] for co in ob.bound_box]),
-            1.0,
-            max([co[0] for co in ob.bound_box]),
-            max([co[1] for co in ob.bound_box]),
-            max([co[2] for co in ob.bound_box]),
-            1.0,
-        )
-    )
-
-    # Calculate Offsets
-    gr2.calculate_offsets(gr2.version == 5)
-
-    return gr2
+def parse(ob, mesh, has_clo=False, version=5, operator=None, triangulate=True,
+          transform=None, preserve_flags=True, override_material_names=False, corner_tangents=None):
+    # Build the logical GR2 buffers first. write() handles their byte layout.
+    from .gr2_export_mesh import build_export
+    return build_export(ob, mesh, transform=transform, has_clo=has_clo, version=version,
+                        operator=operator, triangulate=triangulate, preserve_flags=preserve_flags,
+                        override_material_names=override_material_names, corner_tangents=corner_tangents)
 
 
 def write(gr2, path):
@@ -394,30 +162,26 @@ def write(gr2, path):
     dv.setUint16(pos, gr2.num_attachments, 1)
     pos += 2
 
-    # 16 zero bytes
-    dv.setBigUint64(pos, 0, 1)
-    pos += 8
-    dv.setBigUint64(pos, 0, 1)
-    pos += 8
-
-    # Global bounding box
+    # Global bounding box starts at 0x20. The reserved bytes follow it.
     for co in gr2.bounds:
         dv.setFloat32(pos, co, 1)
         pos += 4
 
-    # Offset of the cached offsets / mesh header / material name offsets /
-    # skeleton bones / attachments. Widths differ (64-bit vs 32-bit pointers),
-    # but which slots are meaningful is otherwise the same on both versions --
-    # in particular, the skeleton-bones slot should be conditional on whether
-    # this file actually has skeleton bones on EITHER version. (The old 32-bit
-    # exporter always wrote 0 there unconditionally; that was a bug, not an
-    # intentional format difference -- fixed here.)
+    # 16 reserved bytes at 0x40
+    dv.setBigUint64(pos, 0, 1)
+    pos += 8
+    dv.setBigUint64(pos, 0, 1)
+    pos += 8
+
+    # Header pointers follow the bounds and reserved bytes. Both versions
+    # use the same field order with different pointer widths. Optional tables
+    # have a zero pointer when absent.
     if is64:
         dv.setUint64(pos, gr2.offset_cached_offsets, 1)
         pos += 8
         dv.setUint64(pos, gr2.offset_mesh_headers, 1)
         pos += 8
-        dv.setUint64(pos, gr2.offset_material_name_offsets, 1)
+        dv.setUint64(pos, gr2.offset_material_name_offsets if gr2.num_materials else 0, 1)
         pos += 8
         if gr2.num_skeleton_bones > 0:
             dv.setUint64(pos, gr2.offset_bones_buffer, 1)
@@ -435,7 +199,7 @@ def write(gr2, path):
         pos += 4
         dv.setUint32(pos, gr2.offset_mesh_headers, 1)
         pos += 4
-        dv.setUint32(pos, gr2.offset_material_name_offsets, 1)
+        dv.setUint32(pos, gr2.offset_material_name_offsets if gr2.num_materials else 0, 1)
         pos += 4
         if gr2.num_skeleton_bones > 0:
             dv.setUint32(pos, gr2.offset_bones_buffer, 1)
@@ -602,48 +366,49 @@ def write(gr2, path):
         dv.setUint8(pos, 0)
         pos += 1
 
-    # Vertices buffer. Byte-identical on both versions (all Uint8/Uint16
-    # fields -- there is no 64-bit-specific vertex encoding).
+    # Vertex fields follow BitFlag2 in the same order as the importer.
+    def byte(value):
+        return max(0, min(255, round(value)))
+
     for mesh in gr2.mesh_buffer.values():
         for vertex in mesh.vertex_buffer.values():
-            dv.setFloat32(pos, vertex.position.x, 1)
-            pos += 4
-            dv.setFloat32(pos, vertex.position.y, 1)
-            pos += 4
-            dv.setFloat32(pos, vertex.position.z, 1)
-            pos += 4
-
-            if hasattr(vertex, "bone_indices") and hasattr(vertex, "bone_weights"):
+            for co in vertex.position:
+                dv.setFloat32(pos, co, 1)
+                pos += 4
+            if mesh.bit_flag2 & 256:
                 for co in vertex.bone_weights:
-                    dv.setUint8(pos, int(co * 255))
+                    dv.setUint8(pos, byte(co * 255))
                     pos += 1
-
                 for co in vertex.bone_indices:
                     dv.setUint8(pos, int(co))
                     pos += 1
-
-            for co in vertex.normals[:3]:
-                dv.setUint8(pos, int((co * 127) + 127))
+            if mesh.bit_flag2 & 2:
+                for co in vertex.normals[:3]:
+                    dv.setUint8(pos, byte(co * 127 + 127))
+                    pos += 1
+                dv.setUint8(pos, 255)
                 pos += 1
-
-            dv.setUint8(pos, 255)
-            pos += 1
-
-            for co in vertex.tangents[:3]:
-                dv.setUint8(pos, int((co * 127) + 127))
+                for co in vertex.tangents[:3]:
+                    dv.setUint8(pos, byte(co * 127 + 127))
+                    pos += 1
+                dv.setUint8(pos, 255 if vertex.tangents[3] > 0 else 0)
                 pos += 1
+            if mesh.bit_flag2 & 16:
+                for co in vertex.color[:3]:
+                    dv.setUint8(pos, byte(co))
+                    pos += 1
+                dv.setUint8(pos, byte(getattr(vertex, "color_alpha", 255)))
+                pos += 1
+            for bit, name in ((32, "uv_layer0"), (64, "uv_layer1"), (128, "uv_layer2")):
+                if mesh.bit_flag2 & bit:
+                    uv = getattr(vertex, name)
+                    dv.setUint16(pos, encodeHalfFloat(uv.x), 1)
+                    pos += 2
+                    dv.setUint16(pos, encodeHalfFloat(1 - uv.y), 1)
+                    pos += 2
 
-            dv.setUint8(pos, 255 if vertex.tangents[3] == 1.0 else 0)
-            pos += 1
-
-            dv.setUint16(pos, encodeHalfFloat(vertex.uv_layer0.x), 1)
-            pos += 2
-            dv.setUint16(pos, encodeHalfFloat(1 - vertex.uv_layer0.y), 1)
-            pos += 2
-
-    # Zero padding
     while (pos % 16) != 0:
-        dv.setUint32(pos, 0)
+        dv.setUint8(pos, 0)
         pos += 1
 
     # Indices buffer. Byte-identical on both versions.
@@ -772,12 +537,10 @@ def write(gr2, path):
         dv.setUint8(pos, 0)
         pos += 1
 
-    # Cached offsets - each entry is (addr: uint32, value: uint32) = 8 bytes
-    # on BOTH versions -- the *value* points at a 64-bit or 32-bit field
-    # depending on version, but the cached-offsets table entry itself is
-    # always this 8-byte (addr, value) pair. Which header addresses are
-    # meaningful (and their bone-entry / mesh-header strides) differs by
-    # version, matching each version's real header layout.
+    # Cached offsets tell the loader where pointer fields live and what they
+    # reference. Each entry is two uint32 values in both versions, even when
+    # the referenced field is 64 bits. Include the attachment-table pointer
+    # in the header as well as each attachment's two string pointers.
     if is64:
         dv.setUint32(pos, 0x50, 1)                               # addr: offsetCachedOffsets
         pos += 4
@@ -787,10 +550,16 @@ def write(gr2, path):
         pos += 4
         dv.setUint32(pos, gr2.offset_mesh_headers, 1)
         pos += 4
-        dv.setUint32(pos, 0x60, 1)                               # addr: offsetMaterialNameOffsets (v5)
-        pos += 4
-        dv.setUint32(pos, gr2.offset_material_name_offsets, 1)
-        pos += 4
+        if gr2.num_materials:
+            dv.setUint32(pos, 0x60, 1)                           # material table pointer
+            pos += 4
+            dv.setUint32(pos, gr2.offset_material_name_offsets, 1)
+            pos += 4
+        if gr2.num_attachments:
+            dv.setUint32(pos, 0x70, 1)
+            pos += 4
+            dv.setUint32(pos, gr2.offset_attachments, 1)
+            pos += 4
 
         # Mesh header pointer entries - v5 mesh header is 64 bytes:
         #   +0:  meshNameOffset (uint64)
@@ -873,10 +642,16 @@ def write(gr2, path):
         pos += 4
         dv.setUint32(pos, gr2.offset_mesh_headers, 1)
         pos += 4
-        dv.setUint32(pos, 88, 1)                     # 0x58
-        pos += 4
-        dv.setUint32(pos, gr2.offset_material_name_offsets, 1)
-        pos += 4
+        if gr2.num_materials:
+            dv.setUint32(pos, 88, 1)                 # 0x58
+            pos += 4
+            dv.setUint32(pos, gr2.offset_material_name_offsets, 1)
+            pos += 4
+        if gr2.num_attachments:
+            dv.setUint32(pos, 0x60, 1)
+            pos += 4
+            dv.setUint32(pos, gr2.offset_attachments, 1)
+            pos += 4
 
         # Mesh header pointer entries - v4 mesh header is 40 bytes:
         #   +0:  meshNameOffset (uint32)
@@ -953,9 +728,8 @@ def write(gr2, path):
         dv.setUint8(pos, 0)
         pos += 1
 
-    # BNRY/LTLE. Byte-identical on both versions.
-    # TODO: Figure out how to handle real collision data, always "no
-    # collision" for now (see gr2_bnry_summary discussion re: round-trip data).
+    # The footer currently records no embedded collision payload. Separate
+    # collision meshes can be exported, but BNRY data is not regenerated.
     dv.setBigUint64(pos, 0, 1)
     pos += 8
     dv.setBigUint64(pos, 0, 1)
@@ -993,72 +767,49 @@ def write(gr2, path):
 
 
 def save(operator, context, path, ob, global_matrix=None, version=5):
-    # type: (Operator, Context, str, Object, Optional[Matrix], int) -> bool
-    from bpy_extras.wm_utils.progress_report import ProgressReport
-
-    with ProgressReport(context.window_manager) as progress:
-        progress.enter_substeps(3, f"Exporting \'{path}\' ...")
-
-        if bpy.ops.object.mode_set.poll():
-            # Enter edit mode.
-            bpy.ops.object.mode_set(mode='EDIT')
-
-            # Sort vertices, faces and edges by material index.
-            bpy.ops.mesh.sort_elements(type='MATERIAL')
-
-            # Exit edit mode.
-            bpy.ops.object.mode_set(mode='OBJECT')
-
-        try:
-            bmesh = ob.to_mesh()
-        except RuntimeError:
-            return False
-
-        # calc_tangents() below cannot handle n-gons (5+ sided faces) at all --
-        # Blender's own error is explicit that only tris/quads are supported --
-        # and unlike quads, n-gons have no valid fallback representation in
-        # GR2 either way, so there's no "leave it as-is" option the way the
-        # Triangulate toggle provides for quads. Real triangulation (not just
-        # the read-only calc_loop_triangles() view used later in parse())
-        # is needed here, so a temporary BMesh is used, only touching n-gon
-        # faces -- quads and tris are left completely alone, so this doesn't
-        # affect or bypass the Triangulate toggle's handling of quads at all.
-        if any(len(p.vertices) > 4 for p in bmesh.polygons):
-            bm = bmesh_module.new()
-            bm.from_mesh(bmesh)
-            ngon_faces = [f for f in bm.faces if len(f.verts) > 4]
-            bmesh_module.ops.triangulate(bm, faces=ngon_faces, quad_method='BEAUTY', ngon_method='BEAUTY')
-            bm.to_mesh(bmesh)
-            bm.free()
-
-        if global_matrix:
-            bmesh.transform(ob.matrix_world @ global_matrix)
-        else:
-            bmesh.transform(ob.matrix_world)
-
-        # If negative scaling we have to invert the normals...
-        if ob.matrix_world.determinant() < 0.0:
-            bmesh.flip_normals()
-
-        # Make sure there is something to write
-        if not len(bmesh.polygons) + len(bmesh.vertices):
-            ob.to_mesh_clear()  # Clean-up
-
-        # Calculate normals and tangents.
-        if bmesh.polygons:
-            # Custom split normals are derived automatically, so calc_tangents()
-            # needs no prior explicit split-normals pass.
-            bmesh.calc_tangents()
-
-        progress.step(f"Parsing Blender Object: \'{ob.name}\' ...", 1)
-        mesh = parse(ob, bmesh, has_clo=operator.has_clo, version=version, operator=operator,
-                     triangulate=operator.triangulate)
-
-        if mesh:
-            progress.step("Done, writing file ...", 2)
-            write(mesh, path)
-            progress.leave_substeps(f"Done, finished exporting: \'{path}\'")
-
-            return True
-        else:
-            return False
+    # Evaluate modifiers on a temporary copy when needed. Keep the original
+    # object and its metadata available to the buffer builder.
+    temporary = None
+    evaluated = None
+    try:
+        # Export skin weights on the rest mesh. Evaluating an Armature modifier
+        # would bake the current pose into positions while retaining the weights.
+        source = ob
+        if any(m.type == 'ARMATURE' and m.show_viewport for m in ob.modifiers):
+            temporary = ob.copy()
+            context.scene.collection.objects.link(temporary)
+            for modifier in list(temporary.modifiers):
+                if modifier.type == 'ARMATURE':
+                    temporary.modifiers.remove(modifier)
+            source = temporary
+            context.view_layer.update()
+        depsgraph = context.evaluated_depsgraph_get()
+        evaluated = source.evaluated_get(depsgraph)
+        mesh = evaluated.to_mesh(preserve_all_data_layers=True, depsgraph=depsgraph)
+        if mesh is None:
+            raise ValueError(f"{ob.name}: could not read mesh data.")
+        transform = evaluated.matrix_world.copy()
+        if global_matrix is not None:
+            transform = global_matrix @ transform
+        corner_tangents = None
+        if mesh.uv_layers and mesh.uv_layers.active:
+            if any(len(p.vertices) > 4 for p in mesh.polygons):
+                from .gr2_export_mesh import triangulated_tangents
+                corner_tangents = triangulated_tangents(mesh)
+            else:
+                mesh.calc_tangents(uvmap=mesh.uv_layers.active.name)
+        gr2 = parse(ob, mesh, has_clo=operator.has_clo, version=version, operator=operator,
+                    triangulate=getattr(operator, "triangulate", True), transform=transform,
+                    preserve_flags=getattr(operator, "preserve_imported_flags", True),
+                    override_material_names=getattr(operator, "override_material_names", False),
+                    corner_tangents=corner_tangents)
+        write(gr2, path)
+        return True
+    except (ValueError, RuntimeError, OverflowError, OSError, TypeError, KeyError, IndexError) as exc:
+        operator.report({'ERROR'}, f"GR2 export failed: {exc}")
+        return False
+    finally:
+        if evaluated is not None:
+            evaluated.to_mesh_clear()
+        if temporary is not None:
+            bpy.data.objects.remove(temporary, do_unlink=True)

@@ -15,7 +15,7 @@ class Granny2:
     __slots__ = ("offset_BNRY", "type_flag", "bounds", "offset_cached_offsets",
                  "offset_mesh_headers", "offset_material_name_offsets", "mesh_buffer",
                  "bone_buffer", "material_names", "num_bytes", "version",
-                 "attachment_bones", "bnry_summary", "offset_attachment_bones")
+                 "attachment_bones", "bnry_summary", "offset_attachment_bones", "has_material_table")
 
     class Bone:
         """
@@ -139,7 +139,7 @@ class Granny2:
         __slots__ = ("_mesh_name", "bone_buffer", "indices_buffer", "offset_bones_buffer",
                      "offset_indices_buffer", "offset_mesh_name", "offset_piece_headers",
                      "offset_vertex_buffer", "piece_header_buffer", "vertex_buffer",
-                     "lod", "raw_bit_flag1")
+                     "lod", "raw_bit_flag1", "raw_bit_flag2")
 
         bone_buffer:         Dict[int, "Granny2.Bone"]
         indices_buffer:      Dict[int, Tuple[int]]
@@ -208,25 +208,20 @@ class Granny2:
                 return 0
 
         @property
-        def bit_flag2(self):           # 0x7C Uint16
-            # type: () -> int
-            flag = 0
-            if getattr(self, "vertex_buffer", None):
-                vertex = self.vertex_buffer[0]
-                if getattr(vertex, "position", None):
-                    flag |= 1
-                if getattr(vertex, "normals", None) and getattr(vertex, "tangents", None):
-                    flag |= 2 | 4 | 8
-                if getattr(vertex, "color", None):
-                    flag |= 16
-                if getattr(vertex, "uv_layer0", None):
-                    flag |= 32
-                if getattr(vertex, "uv_layer1", None):
-                    flag |= 64
-                if getattr(vertex, "uv_layer2", None):
-                    flag |= 128
-                if getattr(vertex, "bone_indices", None) and getattr(vertex, "bone_weights", None):
-                    flag |= 256
+        def bit_flag2(self):
+            if not getattr(self, "vertex_buffer", None):
+                return 0
+            vertex = self.vertex_buffer[0]
+            flag = 1 if hasattr(vertex, "position") else 0
+            if hasattr(vertex, "normals") and hasattr(vertex, "tangents"):
+                original = getattr(self, "raw_bit_flag2", 0)
+                flag |= (original & 14) if original & 2 else 14
+            for attribute, bit in (("color", 16), ("uv_layer0", 32),
+                                   ("uv_layer1", 64), ("uv_layer2", 128)):
+                if hasattr(vertex, attribute):
+                    flag |= bit
+            if hasattr(vertex, "bone_indices") and hasattr(vertex, "bone_weights"):
+                flag |= 256
             return flag
 
         @property
@@ -271,7 +266,7 @@ class Granny2:
         """
 
         __slots__ = ("position", "bone_weights", "bone_indices", "color", "normals", "tangents",
-                     "uv_layer0", "uv_layer1", "uv_layer2")
+                     "uv_layer0", "uv_layer1", "uv_layer2", "color_alpha")
 
         position:     Vector  # vec3
         bone_weights: Vector  # vec4
@@ -320,7 +315,7 @@ class Granny2:
     @property
     def num_cached_offsets(self):      # 0x10 Uint32
         # type: () -> int
-        count = 3
+        count = 2 + bool(self.num_materials)
         if getattr(self, "mesh_buffer", None):
             count += 5 * len(self.mesh_buffer)
         if self.num_materials:
@@ -329,7 +324,10 @@ class Granny2:
             for mesh in self.mesh_buffer.values():
                 if getattr(mesh, "bone_buffer", None):
                     count += mesh.num_used_bones
-        # 2 pointer entries per attachment bone (name, parent bone name)
+        # The header points to the attachment table, whose entries each
+        # contain two string pointers.
+        if self.num_attachments:
+            count += 1
         count += 2 * self.num_attachments
         return count
 
