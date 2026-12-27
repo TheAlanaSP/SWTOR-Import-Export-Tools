@@ -21,8 +21,11 @@ from bpy_extras.io_utils import ExportHelper, axis_conversion, orientation_helpe
 from mathutils import Matrix, Vector
 
 from ..types.gr2 import Granny2
+from ..types.gr2_collision import EMPTY_SECTION
 from ..utils.binary import ArrayBuffer, DataView
 from ..utils.number import encodeHalfFloat
+from .export_gr2_mesh import (
+    add_mesh, finish_export, is_collision_object, new_export, triangulated_tangents, uses_uvs)
 
 
 @orientation_helper(axis_forward='-Z', axis_up='Y')
@@ -69,10 +72,22 @@ class ExportGR2(Operator, ExportHelper):
         default=False,
     )
 
+    grouping: EnumProperty(
+        name="Multiple Objects",
+        description="How to export when several objects are selected",
+        items=(
+            ('SOURCE', "Rebuild Source Files", "Objects imported from the same .gr2 go back into one file, collision mesh included. Any other object gets its own file"),
+            ('SINGLE', "One File", "All selected objects become meshes of a single .gr2"),
+            ('SEPARATE', "One File per Object", "Every selected object gets its own .gr2"),
+        ),
+        default='SOURCE',
+    )
+
     def draw(self, context):
         options = self.layout.box()
         options.label(text="Export Options")
         options.prop(self, "version")
+        options.prop(self, "grouping", text="Multiple")
         options.prop(self, "triangulate")
         options.prop(self, "has_clo", text="Cloth File (.clo)")
         options.prop(self, "preserve_imported_flags")
@@ -99,22 +114,66 @@ class ExportGR2(Operator, ExportHelper):
         if not objects:
             self.report({'ERROR'}, "Select at least one mesh to export.")
             return {'CANCELLED'}
-        for ob in objects:
-            path = (os.path.normpath(self.filepath) if len(objects) == 1 else
-                    os.path.join(os.path.dirname(self.filepath), ob.name.replace(" ", "_") + ".gr2"))
-            if not save(self, context, path, ob, global_matrix=global_matrix, version=int(self.version)):
+        groups = group_objects(objects, self.grouping)
+        folder = os.path.dirname(self.filepath)
+        used_names = set()
+        for name, members in groups:
+            path = (os.path.normpath(self.filepath) if len(groups) == 1 else
+                    os.path.join(folder, _unique_name(name.replace(" ", "_"), used_names) + ".gr2"))
+            _warn_missing_meshes(self, members)
+            if not save(self, context, path, members, global_matrix=global_matrix, version=int(self.version)):
                 return {'CANCELLED'}
         self.report({'INFO'}, "GR2 export complete")
         return {'FINISHED'}
 
 
-def parse(ob, mesh, has_clo=False, version=5, operator=None, triangulate=True,
-          transform=None, preserve_flags=True, override_material_names=False, corner_tangents=None):
-    # Build the logical GR2 buffers first. write() handles their byte layout.
-    from .gr2_export_mesh import build_export
-    return build_export(ob, mesh, transform=transform, has_clo=has_clo, version=version,
-                        operator=operator, triangulate=triangulate, preserve_flags=preserve_flags,
-                        override_material_names=override_material_names, corner_tangents=corner_tangents)
+def group_objects(objects, grouping):
+    # type: (List[Object], str) -> list
+    """[(file name, [objects])], one entry per file to write. Meshes keep the
+    order they had in their source file, with collision meshes last."""
+    def order(ob):
+        return is_collision_object(ob), ob.get("gr2_mesh_index", 0), ob.name
+
+    if grouping == 'SINGLE':
+        members = sorted(objects, key=order)
+        return [(members[0].name, members)]
+
+    by_source = {}
+    for ob in objects:
+        source = ob.get("gr2_source_id") if grouping == 'SOURCE' else None
+        by_source.setdefault(source or ob.name, []).append(ob)
+    return [(members[0].name if len(members) == 1 else members[0].get("gr2_source_name", members[0].name),
+             sorted(members, key=order))
+            for members in by_source.values()]
+
+
+def _unique_name(name, used):
+    # type: (str, set) -> str
+    candidate, number = name, 2
+    while candidate.lower() in used:
+        candidate = f"{name}_{number}"
+        number += 1
+    used.add(candidate.lower())
+    return candidate
+
+
+def _warn_missing_meshes(operator, objects):
+    """Tells the user when a file loses meshes its source .gr2 had."""
+    by_source = {}
+    for ob in objects:
+        if "gr2_source_id" in ob:
+            by_source.setdefault(ob["gr2_source_id"], []).append(ob)
+    for members in by_source.values():
+        total = members[0].get("gr2_mesh_count", 1)
+        present = len({ob.get("gr2_mesh_index") for ob in members})
+        if present < total:
+            operator.report({'WARNING'}, f"{members[0].get('gr2_source_name')}: exporting {present} of the "
+                                         f"source file's {total} meshes.")
+    if (any("gr2_bnry_summary" in ob for ob in objects)
+            and not any(is_collision_object(ob) for ob in objects)):
+        operator.report({'WARNING'}, f"{objects[0].name}: the source file has collision data, but this export "
+                                     "has none. Import it with 'Import Collision Mesh' on and select the "
+                                     "collision mesh too.")
 
 
 def write(gr2, path):
@@ -162,16 +221,13 @@ def write(gr2, path):
     dv.setUint16(pos, gr2.num_attachments, 1)
     pos += 2
 
-    # Global bounding box starts at 0x20. The reserved bytes follow it.
+    # Global bounding box and 16 zero bytes, between 0x20 and 0x50. The box comes
+    # first in 64-bit files, and the zeros do in 32-bit ones.
+    pos = 0x20 if is64 else 0x30
     for co in gr2.bounds:
         dv.setFloat32(pos, co, 1)
         pos += 4
-
-    # 16 reserved bytes at 0x40
-    dv.setBigUint64(pos, 0, 1)
-    pos += 8
-    dv.setBigUint64(pos, 0, 1)
-    pos += 8
+    pos = 0x50
 
     # Header pointers follow the bounds and reserved bytes. Both versions
     # use the same field order with different pointer widths. Optional tables
@@ -629,7 +685,7 @@ def write(gr2, path):
             for i, bone in mesh.bone_buffer.items():
                 dv.setUint32(pos, mesh.offset_bones_buffer + (32 * i), 1)      # addr: bone name ptr field
                 pos += 4
-                dv.setUint32(pos, offset_bone_names if i == 0 else offset, 1)  # value: string location
+                dv.setUint32(pos, offset, 1)  # value: string location
                 offset += len(bone.name) + 1
                 pos += 4
 
@@ -719,7 +775,7 @@ def write(gr2, path):
             for i, bone in mesh.bone_buffer.items():
                 dv.setUint32(pos, mesh.offset_bones_buffer + (28 * i), 1)
                 pos += 4
-                dv.setUint32(pos, offset_bone_names if i == 0 else offset, 1)
+                dv.setUint32(pos, offset, 1)
                 offset += len(bone.name) + 1
                 pos += 4
 
@@ -728,30 +784,15 @@ def write(gr2, path):
         dv.setUint8(pos, 0)
         pos += 1
 
-    # The footer currently records no embedded collision payload. Separate
-    # collision meshes can be exported, but BNRY data is not regenerated.
-    dv.setBigUint64(pos, 0, 1)
-    pos += 8
-    dv.setBigUint64(pos, 0, 1)
-    pos += 8
-    dv.setBigUint64(pos, 0, 1)
-    pos += 8
-    dv.setBigUint64(pos, 0, 1)
-    pos += 8
-
-    # Bounding box
-    dv.setFloat32(pos, gr2.bounds.min_x, 1)
-    pos += 4
-    dv.setFloat32(pos, gr2.bounds.min_y, 1)
-    pos += 4
-    dv.setFloat32(pos, gr2.bounds.min_z, 1)
-    pos += 4
-    dv.setFloat32(pos, gr2.bounds.max_x, 1)
-    pos += 4
-    dv.setFloat32(pos, gr2.bounds.max_y, 1)
-    pos += 4
-    dv.setFloat32(pos, gr2.bounds.max_z, 1)
-    pos += 4
+    # Collision section (just two zero counts when there is no collision mesh),
+    # followed by the collision mesh's bounds and the global ones.
+    for value in getattr(gr2, "collision_section", None) or EMPTY_SECTION:
+        dv.setUint8(pos, value)
+        pos += 1
+    for bounds in (getattr(gr2, "collision_bounds", None) or Granny2.BoundingBox(), gr2.bounds):
+        for co in (bounds.min_x, bounds.min_y, bounds.min_z, bounds.max_x, bounds.max_y, bounds.max_z):
+            dv.setFloat32(pos, co, 1)
+            pos += 4
     dv.setUint32(pos, 0, 1)
     pos += 4
     for char in "EGCD":
@@ -766,7 +807,23 @@ def write(gr2, path):
         dv.buffer.tofile(file)
 
 
-def save(operator, context, path, ob, global_matrix=None, version=5):
+def save(operator, context, path, objects, global_matrix=None, version=5):
+    # type: (Operator, Context, str, List[Object], Optional[Matrix], int) -> bool
+    """Writes all of `objects` as the meshes of one .gr2."""
+    preserve_flags = getattr(operator, "preserve_imported_flags", True)
+    try:
+        gr2 = new_export(version)
+        for ob in objects:
+            _add_object(gr2, operator, context, ob, global_matrix, preserve_flags)
+        finish_export(gr2, objects, has_clo=operator.has_clo, preserve_flags=preserve_flags, operator=operator)
+        write(gr2, path)
+        return True
+    except (ValueError, RuntimeError, OverflowError, OSError, TypeError, KeyError, IndexError) as exc:
+        operator.report({'ERROR'}, f"GR2 export failed: {exc}")
+        return False
+
+
+def _add_object(gr2, operator, context, ob, global_matrix, preserve_flags):
     # Evaluate modifiers on a temporary copy when needed. Keep the original
     # object and its metadata available to the buffer builder.
     temporary = None
@@ -792,22 +849,18 @@ def save(operator, context, path, ob, global_matrix=None, version=5):
         if global_matrix is not None:
             transform = global_matrix @ transform
         corner_tangents = None
-        if mesh.uv_layers and mesh.uv_layers.active:
+        if uses_uvs(ob, mesh):
+            # Tangents follow the first UV layer, whichever one is active.
+            uv_name = mesh.uv_layers[0].name
             if any(len(p.vertices) > 4 for p in mesh.polygons):
-                from .gr2_export_mesh import triangulated_tangents
-                corner_tangents = triangulated_tangents(mesh)
+                corner_tangents = triangulated_tangents(mesh, uv_name)
             else:
-                mesh.calc_tangents(uvmap=mesh.uv_layers.active.name)
-        gr2 = parse(ob, mesh, has_clo=operator.has_clo, version=version, operator=operator,
-                    triangulate=getattr(operator, "triangulate", True), transform=transform,
-                    preserve_flags=getattr(operator, "preserve_imported_flags", True),
-                    override_material_names=getattr(operator, "override_material_names", False),
-                    corner_tangents=corner_tangents)
-        write(gr2, path)
-        return True
-    except (ValueError, RuntimeError, OverflowError, OSError, TypeError, KeyError, IndexError) as exc:
-        operator.report({'ERROR'}, f"GR2 export failed: {exc}")
-        return False
+                mesh.calc_tangents(uvmap=uv_name)
+        add_mesh(gr2, ob, mesh, operator=operator, transform=transform,
+                 triangulate=getattr(operator, "triangulate", True),
+                 preserve_flags=preserve_flags,
+                 override_material_names=getattr(operator, "override_material_names", False),
+                 corner_tangents=corner_tangents)
     finally:
         if evaluated is not None:
             evaluated.to_mesh_clear()

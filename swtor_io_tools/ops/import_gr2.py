@@ -27,6 +27,7 @@ from pathlib import Path
 from typing import Optional, Set
 import time
 from itertools import chain
+from uuid import uuid4
 
 import bpy
 import numpy as np
@@ -295,10 +296,11 @@ def read(operator, filepath):
     num_attachment_bones = dv.getUint16(pos, 1)          # Number of attachment bones in this file
     pos += 2
 
-    # The global bounds precede the 16 reserved bytes in the BWAG header.
+    # Global bounds and 16 zero bytes, between 0x20 and 0x50. The bounds come
+    # first in 64-bit files, and the zeros do in 32-bit ones.
+    pos = 0x20 if gr2.version == 5 else 0x30
     gr2.bounds = Granny2.BoundingBox([dv.getFloat32(pos + (i * 4), 1) for i in range(8)])
-    pos += 32
-    pos += 16
+    pos = 0x50
 
 
 
@@ -808,7 +810,10 @@ def build(gr2,
     # Data that will be used for publishing results
     # via scene props to other add-ons
     resulting_single_mesh_blender_objects = []
-    
+
+    source_id = uuid4().hex
+    source_name = re.split(r"[\\/]", filepath)[-1].rsplit(".", 1)[0]
+
     # NOTE: Create Materials
     for i, material in gr2.material_names.items():
         bpy.data.materials.new(name=material).use_nodes = True
@@ -834,27 +839,17 @@ def build(gr2,
         blend_mesh.from_pydata([vert.position for vert in mesh.vertex_buffer.values()],
                           [],
                           [index for index in mesh.indices_buffer.values()])
-
-        # Populate corner colours before validate() removes duplicate faces.
-        # Blender then removes the matching corner data along with those faces.
-        if mesh.raw_bit_flag2 & 16:
-            attr = blend_mesh.color_attributes.new(name="GR2 Color", type='FLOAT_COLOR', domain='CORNER')
-            colors = np.array([
-                (*[max(0, min(255, c)) / 255.0 for c in v.color], v.color_alpha / 255.0)
-                for v in mesh.vertex_buffer.values()
-            ], dtype=np.float32)
-            indices = np.fromiter(chain.from_iterable(mesh.indices_buffer.values()), dtype=np.int32)
-            attr.data.foreach_set("color", colors[indices].ravel())
         
         # Original (file-exact) material names in slot order. Blender renames
         # data-blocks on name collision (e.g. a second "default" material becomes
         # "default.001"), which is common across SWTOR assets, so this is captured
         # separately rather than trusted to bpy.data.materials[...].name later.
         original_material_names = []
+        material_indices = []
 
-        if mesh.bit_flag2 & 32:  # 0x20
+        # Collision meshes have no UVs, but do have materials per piece.
+        if mesh.bit_flag2 & 32 or gr2.has_material_table:  # 0x20
             # Link Materials
-            material_indices = []
             for j, piece in mesh.piece_header_buffer.items():
                 material = gr2.material_names[j if piece.material_index == 4294967295 else piece.material_index]
                 blend_mesh.materials.append(bpy.data.materials[material])
@@ -907,6 +902,24 @@ def build(gr2,
             blend_mesh.normals_split_custom_set(custom_loop_normals.reshape(-1, 3).tolist())
 
 
+        elif material_indices and len(material_indices) == len(blend_mesh.polygons):
+            blend_mesh.polygons.foreach_set("material_index", material_indices)
+
+
+        # Keep the file's vertex colour bytes as they are: a byte attribute holds
+        # them exactly, and painting on it shows the values that get exported.
+        # Store it on corners so it can be edited independently at seams.
+        if mesh.raw_bit_flag2 & 16:
+            attr = blend_mesh.color_attributes.new(name="GR2 Color", type='BYTE_COLOR', domain='CORNER')
+            colors = np.array([
+                (*[max(0, min(255, c)) / 255.0 for c in v.color], v.color_alpha / 255.0)
+                for v in mesh.vertex_buffer.values()
+            ], dtype=np.float32)
+            # Read the indices back from the mesh: validate() may have removed faces
+            indices = np.empty(len(blend_mesh.loops), dtype=np.int32)
+            blend_mesh.loops.foreach_get("vertex_index", indices)
+            attr.data.foreach_set("color_srgb", colors[indices].ravel())
+
         # Create Blender Object
         if use_file_name_as_object_name:
             # Crude filepath separator-agnostic handling
@@ -940,6 +953,11 @@ def build(gr2,
         # File-level: replicated onto every sibling object produced from this same
         # source file, since the exporter operates per-object (one object = one
         # exported .gr2), and any one of them might be the one selected for export.
+        # The source id tells apart separate imports of the same file.
+        ob["gr2_source_id"] = source_id
+        ob["gr2_source_name"] = source_name
+        ob["gr2_mesh_index"] = i
+        ob["gr2_mesh_count"] = len(gr2.mesh_buffer)
         ob["gr2_type_flag"] = gr2.type_flag
         ob["gr2_attachment_bones"] = json.dumps(gr2.attachment_bones)
         if gr2.bnry_summary is not None:

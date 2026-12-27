@@ -4,6 +4,7 @@ from typing import Dict, Iterator, List, Sequence, Tuple, Union
 
 from mathutils import Color, Vector
 
+from .gr2_collision import EMPTY_SECTION
 from ..utils.binary import DataView
 from ..utils.string import readString
 
@@ -15,7 +16,8 @@ class Granny2:
     __slots__ = ("offset_BNRY", "type_flag", "bounds", "offset_cached_offsets",
                  "offset_mesh_headers", "offset_material_name_offsets", "mesh_buffer",
                  "bone_buffer", "material_names", "num_bytes", "version",
-                 "attachment_bones", "bnry_summary", "offset_attachment_bones", "has_material_table")
+                 "attachment_bones", "bnry_summary", "offset_attachment_bones", "has_material_table",
+                 "collision_section", "collision_bounds")
 
     class Bone:
         """
@@ -189,7 +191,7 @@ class Granny2:
             override = getattr(self, "raw_bit_flag1", None)
             if override is not None:
                 return override
-            return 0 if getattr(self, "bone_buffer", None) else 128
+            return 0 if self.bit_flag2 & 256 else 0x8000
 
         @property
         def num_pieces(self):          # 0x78 Uint16
@@ -365,6 +367,12 @@ class Granny2:
         # type: () -> int
         return getattr(self, "offset_attachment_bones", 0) or 0
 
+    @property
+    def footer_size(self):
+        # type: () -> int
+        # Collision section, collision bounds, global bounds, zero, EGCD chunk.
+        return len(getattr(self, "collision_section", None) or EMPTY_SECTION) + 24 + 24 + 4 + 12
+
     def calculate_offsets64(self):
 
         count = 0
@@ -456,12 +464,9 @@ class Granny2:
 
         while (count % 16) != 0:
             count += 1
-        #BNRY/LTLE
+        # BNRY/LTLE
         self.offset_BNRY = count
-        count += 32
-        count += 28
-        # EGCD
-        count += 12
+        count += self.footer_size
         self.num_bytes = count
 
     def calculate_offsets(self, is64=False):
@@ -546,17 +551,13 @@ class Granny2:
                     count += len(bone.name) + 1
         while (count % 16) != 0:
             count += 1
-        # Cache entries are 8 bytes on both formats. Count the same optional
-        # header pointers and table entries that write() actually emits.
+        # Cached Offsets
         self.offset_cached_offsets = count
-        count += self.num_cached_offsets * 8
+        # Each cached offset takes 8 bytes, same as the 64-bit path, so derive it from the count
+        count += 8 * self.num_cached_offsets
         while (count % 16) != 0:
             count += 1
         # BNRY/LTLE
         self.offset_BNRY = count
-        count += 32
-        # Bounding Box
-        count += 28
-        # EGCD
-        count += 12
+        count += self.footer_size
         self.num_bytes = count
