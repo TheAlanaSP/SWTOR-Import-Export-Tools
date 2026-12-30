@@ -47,6 +47,19 @@ from ..utils.string import readString
 from ..types.shared import job_results  # add-on-wide global-like dict
 
 
+class SWTOR_FH_gr2(bpy.types.FileHandler):
+    """Let the existing GR2 importer handle files dropped into the 3D Viewport."""
+    bl_idname = "SWTOR_FH_gr2"
+    bl_label = "SWTOR Objects and Skeletons"
+    bl_import_operator = "import_mesh.gr2"
+    bl_file_extensions = ".gr2"
+
+    @classmethod
+    def poll_drop(cls, context):
+        # importing creates objects, so leave other editors and edit modes alone
+        return bool(context.area and context.area.type == 'VIEW_3D' and context.mode == 'OBJECT')
+
+
 class ImportGR2(Operator):
     """
     Import SWTOR GR2 file format (.gr2)
@@ -85,6 +98,7 @@ class ImportGR2(Operator):
         name="File Path",
         description="File path used for importing the GR2 file",
         type=OperatorFileListElement,
+        options={'HIDDEN', 'SKIP_SAVE'},
     )
     
     filter_glob: StringProperty(
@@ -189,7 +203,10 @@ class ImportGR2(Operator):
         # filled as a param in an external call. (After an import it holds
         # just the folder, so the File Browser reopens there: see
         # remember_folder().)
-        if is_file_call(self.filepath):
+        # a drop can supply a folder and filenames without setting filepath.
+        # use the preferences above and let execute read the whole selection once.
+        # opening the import menu still gives us the usual file browser.
+        if (self.directory and self.files) or is_file_call(self.filepath):
             return self.execute(context)
         context.window_manager.fileselect_add(self)
         return {'RUNNING_MODAL'}
