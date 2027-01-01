@@ -25,11 +25,12 @@ from bpy.props import FloatVectorProperty
 from bpy.types import Context, KeyMap, Menu, PropertyGroup
 
 from .addon_prefs import Prefs
+from .utils.file_drop import HANDLERS as DROP_HANDLERS
 
 from .ops.export_gr2             import ExportGR2
 from .ops.import_area             import ImportAREA
 from .ops.import_fxspec           import ImportFXSPEC
-from .ops.import_gr2             import ImportGR2, SWTOR_FH_gr2
+from .ops.import_gr2             import ImportGR2
 from .ops.import_cha             import ImportCHA
 from .ops.import_clo             import ImportCLO
 from .ops.import_jba             import ImportJBA
@@ -151,8 +152,8 @@ classes = (
     ImportCLO,
     ImportFXSPEC,
     ImportGR2,
-    SWTOR_FH_gr2,
     ImportJBA,
+    *DROP_HANDLERS,
     NODE_OT_ngroup_edit,
     NODE_MT_swtor_shaders_menu,
     NODE_OT_add_swtor_shader_group,
