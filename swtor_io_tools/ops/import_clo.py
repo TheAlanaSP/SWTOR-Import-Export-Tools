@@ -244,6 +244,8 @@ class ImportCLO(Operator, ImportHelper):
         """
         if self.armature_name and (self.filepath or self.files):
             return self.execute(context)
+        # let scripts targeting a named armature carry on as usual above
+        # when we drop a clo we still need to choose between rig and physics
         if file_drop.is_drop(self, event):
             return file_drop.show_options(self, context)
         return super().invoke(context, event)

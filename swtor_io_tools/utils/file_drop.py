@@ -8,6 +8,8 @@ def viewport_drop(context):
     return bool(context.area and context.area.type == 'VIEW_3D' and context.mode == 'OBJECT')
 
 
+# each file type points back to the same importer we use in file > import
+# so we only have one set of options to keep up to date
 class SWTOR_FH_gr2(bpy.types.FileHandler):
     bl_idname = "SWTOR_FH_gr2"
     bl_label = "SWTOR Objects and Skeletons"
@@ -58,6 +60,8 @@ HANDLERS = (SWTOR_FH_gr2, SWTOR_FH_clo, SWTOR_FH_fxspec, SWTOR_FH_jba)
 def is_drop(operator, event):
     # blender supplies the folder and filenames together. a single file may
     # also arrive as just a filepath. don't mistake the last folder for a drop.
+    # skip_save on each importer keeps the previous file list from
+    # opening this popup again when we go back to file > import
     if operator.files and operator.directory:
         return True
     return (getattr(event, 'type', None) == 'DROP'

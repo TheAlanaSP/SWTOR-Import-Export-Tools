@@ -187,6 +187,8 @@ class ImportGR2(Operator):
         self.job_results_rich       = False
         self.job_results_accumulate = False
 
+        # load our usual settings first so we can tweak them for this import
+        # without having to change the defaults in the add-on preferences
         if file_drop.is_drop(self, event):
             return file_drop.show_options(self, context)
         if is_file_call(self.filepath):

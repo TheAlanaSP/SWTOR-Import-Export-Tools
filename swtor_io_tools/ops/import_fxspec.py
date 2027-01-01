@@ -762,6 +762,7 @@ class ImportFXSPEC(Operator):
         box.prop(self, "fxspec_import_all_empties")
 
     def invoke(self, context, event):
+        # if we've already dropped the files we only need the options
         if file_drop.is_drop(self, event):
             return file_drop.show_options(self, context)
         context.window_manager.fileselect_add(self)

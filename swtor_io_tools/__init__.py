@@ -153,6 +153,7 @@ classes = (
     ImportFXSPEC,
     ImportGR2,
     ImportJBA,
+    # register the importers first so the drop handlers can find them
     *DROP_HANDLERS,
     NODE_OT_ngroup_edit,
     NODE_MT_swtor_shaders_menu,

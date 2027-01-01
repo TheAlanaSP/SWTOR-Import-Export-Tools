@@ -30,13 +30,30 @@ menu = SimpleNamespace(files=[], directory="models/", filepath="models/")
 assert import_gr2.ImportGR2.invoke(menu, context, None) == {'RUNNING_MODAL'}
 window.fileselect_add.assert_called_once_with(menu)
 
-handler = import_gr2.SWTOR_FH_gr2
+handler = addon.DROP_HANDLERS[0]
 assert handler.is_registered and handler.bl_import_operator == import_gr2.ImportGR2.bl_idname
 assert handler.bl_file_extensions == ".gr2"
 for area, mode, allowed in (("VIEW_3D", "OBJECT", True), ("VIEW_3D", "EDIT_MESH", False),
                             ("NODE_EDITOR", "OBJECT", False), (None, "OBJECT", False)):
-    context = SimpleNamespace(area=SimpleNamespace(type=area) if area else None, mode=mode)
-    assert handler.poll_drop(context) == allowed
+    view = SimpleNamespace(area=SimpleNamespace(type=area) if area else None, mode=mode)
+    assert handler.poll_drop(view) == allowed
+
+# every format should wait for confirmation, including single-file drops.
+# dismissing the dialog should not call execute or start reading a file.
+for handler, importer in zip(addon.DROP_HANDLERS, (addon.ImportGR2, addon.ImportCLO,
+                                                   addon.ImportFXSPEC, addon.ImportJBA)):
+    assert handler.is_registered and handler.bl_import_operator == importer.bl_idname
+    ext = handler.bl_file_extensions
+    for count in (0, 1, 2):
+        window.reset_mock()
+        window.invoke_props_dialog.return_value = {'RUNNING_MODAL'}
+        op = SimpleNamespace(files=[SimpleNamespace(name=f"item{i}{ext}") for i in range(count)],
+                             filepath="item"+ext, directory="models/", armature_name="",
+                             filename_ext=ext, execute=MagicMock())
+        assert importer.invoke(op, context, SimpleNamespace(type="DROP")) == {'RUNNING_MODAL'}
+        window.invoke_props_dialog.assert_called_once()
+        window.fileselect_add.assert_not_called()
+        op.execute.assert_not_called()
 
 # use actual files so we can check both the importer and the dropped file list
 paths = [Path(p).resolve() for p in sys.argv[sys.argv.index("--") + 1:]]
@@ -55,8 +72,6 @@ import_gr2.load = observe
 
 
 def invoke(**kwargs):
-    if not bpy.app.background:
-        return bpy.ops.import_mesh.gr2('INVOKE_DEFAULT', **kwargs)
     # background blender skips invoke, so feed the same arguments to it directly.
     # keep the real execute and load functions so this still imports actual meshes.
     operator = SimpleNamespace(
@@ -71,7 +86,16 @@ def invoke(**kwargs):
         report=lambda level, message: print(level, message),
     )
     operator.execute = lambda context: import_gr2.ImportGR2.execute(operator, context)
-    return import_gr2.ImportGR2.invoke(operator, bpy.context, None)
+    window.reset_mock()
+    window.invoke_props_dialog.return_value = {'RUNNING_MODAL'}
+    result = import_gr2.ImportGR2.invoke(operator, context, None)
+    if operator.files:
+        assert result == {'RUNNING_MODAL'} and not loaded
+        window.invoke_props_dialog.assert_called_once()
+        assert window.invoke_props_dialog.call_args.kwargs['confirm_text'] == 'Import'
+        # simulate pressing import after reviewing the preferences
+        return operator.execute(bpy.context)
+    return result
 
 
 try:

@@ -387,10 +387,12 @@ class ImportJBA(Operator):
         self.scale_animation = prefs.gr2_scale_object
         self.scale_factor = prefs.gr2_scale_factor
 
-        # A file path passed in by a script imports straight away. (After an
-        # import `filepath` holds just the folder, so the File Browser reopens there.)
+        # check for a drop first as blender can also give us a single filepath
         if file_drop.is_drop(self, event):
             return file_drop.show_options(self, context)
+
+        # scripts can still pass a filepath directly. a remembered folder
+        # just tells the file browser where to open next time
         if is_file_call(self.filepath):
             return self.execute(context)
         context.window_manager.fileselect_add(self)
